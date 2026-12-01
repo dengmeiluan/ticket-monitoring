@@ -1067,7 +1067,7 @@ _LOGIN_ALERT_STREAK = {}   # plat -> 连续在燃轮数（内存态：重启复�
 #                           重新累计，与 login_suspect 类级标记同哲学）
 
 
-def _channel_login_alert_sentinel(user_notifiers, logger):
+def _channel_login_alert_sentinel(user_notifiers, logger, ch_rows=None):
     """渠道会话失效钉钉告警哨（r338 用户提案「渠道问题应告警出来方便
     干预」）：login_suspect（类级失效证据，采集现场产生点捕获）连续
     ≥2 轮在燃 → 推钉钉，让人及时到配置页重登。
@@ -1080,7 +1080,14 @@ def _channel_login_alert_sentinel(user_notifiers, logger):
     降 INFO 只记（每 3 日再推一次防遗忘）；恢复单条通知（告警闭环——
     「好了没」不用再问）；推送面按用户启用平台过滤（多租户不扰无关
     用户）；send 单发零重试铁律不涉；正文短词面（防指纹带）且全部
-    走安全集在册字符。"""
+    走安全集在册字符。
+
+    `ch_rows`（本轮渠道合计行数）把「某条通路要登录」与「渠道会话失效」
+    分开：`login_suspect` 是类级标记，任一条通路被服务端按未登录处理就会
+    置位，而同一轮其它通路可能照常供数（2026-12-01 实录：ctrip PC 列表
+    9 次 `login`，同轮 H5 196 次 ok / 22444 行）。此时催「会话可能已失效、
+    请重登」是误导——按已恢复处理，归零 streak，历史告警补恢复通知。
+    """
     import datetime as _dt
     from crawlers import REGISTRY
     today = _dt.date.today().isoformat()
@@ -1095,7 +1102,20 @@ def _channel_login_alert_sentinel(user_notifiers, logger):
             _LOGIN_ALERT_STREAK.pop(plat, None)
             continue
         key = (plat, "login")
-        if getattr(cls, "login_suspect", False):
+        suspect = bool(getattr(cls, "login_suspect", False))
+        produced = int((ch_rows or {}).get(plat, 0) or 0)
+        if suspect and produced > 0:
+            # 渠道本轮有记录 → 会话没失效，只是被拦的那条通路需要重登。
+            # 按「已恢复」走下面 else 分支：streak 归零；若此前真告警过，
+            # 补一条恢复通知闭环。留痕每日一条，避免每轮刷屏。
+            _hk = (plat, "loginpath")
+            if _SENT_LAST.get(_hk) != today:
+                _SENT_LAST[_hk] = today
+                _sent_save()
+                logger.info("[渠道告警] %s 本轮出数 %d 行，仅某通路需登录"
+                            "（不按会话失效告警）", plat, produced)
+            suspect = False
+        if suspect:
             streak = _LOGIN_ALERT_STREAK.get(plat, 0) + 1
             _LOGIN_ALERT_STREAK[plat] = streak
             _sent_save()   # streak 持久化：跨重启累计（长轮周期+频繁
@@ -4138,7 +4158,7 @@ def make_sweep_job(cfg, rt, logger, storage, charts_fn):
         # 问题浮出推送面，日志级告警用户零感知实录）
         try:
             _channel_login_alert_sentinel(
-                list(zip(users, alerters)), logger)
+                list(zip(users, alerters)), logger, ch_rows)
         except Exception as e:
             logger.warning("[渠道告警] 哨异常: %s", e)
         # **自适应退避**（2026-11-06）：把"这一轮有多不顺"折算成下一轮的
